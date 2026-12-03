@@ -1,34 +1,58 @@
-x86/tdx: take a guest's private pages out of the kernel direct map
+x86/tdx: take guest private, Secure EPT, and TD control pages out of the kernel direct map
 
 SPDX-License-Identifier: GPL-2.0-only
 
-Written against Ubuntu linux 7.0.0-43.43 (resolute), which is upstream v7.0
+Written against Ubuntu linux 7.0.0-44.44 (resolute), which is upstream v7.0
 plus Ubuntu's changes. Apply with "patch -p1" in the top of that tree.
 
-A page that TDH.MEM.PAGE.ADD or TDH.MEM.PAGE.AUG has given to a TDX guest is
-still mapped writable in the host kernel's direct map. A host store through
-that mapping lands with the host's key and clears the TD-owner bit of the
-64-byte line. The guest's next read of the line is a machine check.
+A page owned by a TDX guest (guest private RAM, Secure EPT tables, or TD
+control pages: TDR, TDCS, TDVPR, TDCX) remains mapped writable in the host
+kernel's direct map by default. Any host write through that mapping uses the
+host key and clears the TD-owner bit of the 64-byte cache line, poisoning it.
+A later guest or SEAM-mode access to that line raises a machine check; on
+hosts without SEAM_NR it triggers an SMI storm or a host CATERR reset.
 
-With this patch the host kernel has no mapping of such a page while a guest
-owns it:
+With this patch (v3), the host kernel has no direct-map mapping for those
+pages while the TDX module or guest owns them:
 
-  - guest_memfd splits the direct map around the page to 4K before the page
-    is handed to KVM. The split can allocate and sleep, so it is done there
-    and not under mmu_lock.
-  - After ADD or AUG returns success, the page's cache lines are flushed once
-    more, its 4K direct-map entry is cleared, and the kernel TLB is flushed
-    on every CPU. The flush has to come first: CLFLUSHOPT faults on a page
-    that is not mapped. A failed SEAMCALL leaves the page mapped.
-  - Secure EPT pages, TD control pages and the ADD source page stay mapped.
-  - When the page is removed from the guest, the entry is put back after
-    TDH.PHYMEM.PAGE.WBINVD succeeds and before tdx_quirk_reset_page(), which
-    writes through the direct map.
-  - /proc/tdx_direct_map counts each change: hide_ok, hide_fail,
-    unshield_ok, unshield_fail.
+  - Pre-split on sleepable paths:
+    * guest_memfd splits private RAM pages to 4 KiB in kvm_gmem_get_pfn() and
+      __kvm_gmem_populate() before KVM takes mmu_lock (fast-path skips CPA
+      when already 4 KiB).
+    * KVM MMU splits every page in mmu_external_spt_cache to 4 KiB in
+      sleepable mmu_topup_memory_caches().
+    * KVM TDX splits TDR, TDCS, TDVPR, and TDCX control pages to 4 KiB
+      immediately after alloc_page() in sleepable init paths.
+  - Hide after successful SEAMCALL:
+    * Guest RAM: TDH.MEM.PAGE.ADD and TDH.MEM.PAGE.AUG
+    * Secure EPT: TDH.MEM.SEPT.ADD
+    * TD control pages: TDH.MNG.CREATE, TDH.MNG.ADDCX, TDH.VP.CREATE,
+      TDH.VP.ADDCX
+    Each flushes cache lines first (CLFLUSHOPT faults if unmapped), clears
+    the 4 KiB direct-map PTE, and flushes the kernel TLB on every CPU (using
+    flush_tlb_all() when _PAGE_GLOBAL is absent so PCID-tagged entries are
+    invalidated). Failed SEAMCALLs leave the page mapped.
+  - Safe restore and leak-on-failure:
+    * On reclaim (guest private pages, Secure EPT, and TD control pages
+      including TDR after TDH.PHYMEM.PAGE.WBINVD), the 4 KiB direct-map leaf
+      is restored with _PAGE_PRESENT | _PAGE_RW | _PAGE_GLOBAL before
+      MOVDIR64B reset and page free.
+    * If reclaim or unshield fails, the page is pinned with an extra
+      reference and leaked intentionally so it is never wiped or returned to
+      the buddy allocator while unmapped.
+  - Unconditional MOVDIR64B reset on reclaim:
+    * tdx_quirk_reset_paddr() runs MOVDIR64B on every CPU that advertises
+      X86_FEATURE_MOVDIR64B (not only X86_BUG_TDX_PW_MCE models), converting
+      reclaimed cache lines back to host ownership with full-line writes.
+  - /proc/tdx_direct_map exposes 14 counters:
+    hide_ok, hide_fail, hide_full_flush, unshield_ok, unshield_fail,
+    leak_pinned, leak_pin_fail, sept_hide_ok, sept_hide_fail, ctrl_hide_ok,
+    ctrl_hide_fail, reclaim_unshield_ok, reclaim_unshield_fail,
+    reset_movdir64b_ok.
 
 KVM is a module, so set_memory_4k(), set_direct_map_invalid_noflush(),
-set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
+set_direct_map_default_noflush(), set_direct_map_default_global_noflush(),
+and flush_tlb_kernel_range() are exported.
 
 --- a/arch/x86/mm/pat/set_memory.c
 +++ b/arch/x86/mm/pat/set_memory.c
@@ -40,7 +64,7 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  
  int set_memory_nonglobal(unsigned long addr, int numpages)
  {
-@@ -2688,11 +2689,13 @@
+@@ -2688,12 +2689,36 @@
  {
  	return __set_pages_np(page, 1, 0);
  }
@@ -52,8 +76,31 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  }
 +EXPORT_SYMBOL_GPL(set_direct_map_default_noflush);
  
++/*
++ * Restore a 4K direct-map leaf to P|RW with _PAGE_GLOBAL (when enabled in
++ * __default_kernel_pte_mask) in a single CPA update. Declared in <asm/tdx.h>.
++ */
++int set_direct_map_default_global_noflush(struct page *page);
++int set_direct_map_default_global_noflush(struct page *page)
++{
++	unsigned long tempaddr = (unsigned long)page_address(page);
++	struct cpa_data cpa = {
++		.vaddr		= &tempaddr,
++		.pgd		= NULL,
++		.numpages	= 1,
++		.mask_set	= __pgprot(_PAGE_PRESENT | _PAGE_RW |
++					   (_PAGE_GLOBAL & __default_kernel_pte_mask)),
++		.mask_clr	= __pgprot(0),
++		.flags		= CPA_NO_CHECK_ALIAS,
++	};
++
++	return __change_page_attr_set_clr(&cpa, 0);
++}
++EXPORT_SYMBOL_GPL(set_direct_map_default_global_noflush);
++
  int set_direct_map_valid_noflush(struct page *page, unsigned nr, bool valid)
  {
+ 	if (valid)
 --- a/arch/x86/mm/tlb.c
 +++ b/arch/x86/mm/tlb.c
 @@ -1562,6 +1562,7 @@
@@ -66,15 +113,41 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
   * This can be used from process context to figure out what the value of
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
-@@ -7,6 +7,7 @@
+@@ -7,8 +7,33 @@
  #include <linux/mempolicy.h>
  #include <linux/pseudo_fs.h>
  #include <linux/pagemap.h>
++#ifdef CONFIG_X86
 +#include <linux/set_memory.h>
++#include <asm/pgtable.h>
++#endif
  
  #include "kvm_mm.h"
++
++#ifdef CONFIG_X86
++static int kvm_gmem_split_direct_map_4k(struct page *page)
++{
++	unsigned long addr = (unsigned long)page_address(page);
++	unsigned int level;
++	pte_t *pte;
++
++	/* Fast path: skip CPA lock when already 4K; rare coalescing degrades safely via hide_fail. */
++	pte = lookup_address(addr, &level);
++	if (pte && level == PG_LEVEL_4K)
++		return 0;
++
++	return set_memory_4k(addr, 1);
++}
++#else
++static inline int kvm_gmem_split_direct_map_4k(struct page *page)
++{
++	return 0;
++}
++#endif
  
-@@ -814,12 +815,22 @@
+ static struct vfsmount *kvm_gmem_mnt;
+ 
+@@ -814,12 +839,22 @@
  
  	folio_unlock(folio);
  
@@ -92,7 +165,7 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
 +	 * Split while this can sleep. tdx_mem_page_aug() runs under the
 +	 * non-sleeping mmu_lock and must not split a large direct map.
 +	 */
-+	if (set_memory_4k((unsigned long)page_address(*page), 1)) {
++	if (kvm_gmem_split_direct_map_4k(*page)) {
 +		folio_put(folio);
 +		return -ENOMEM;
 +	}
@@ -101,11 +174,11 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  }
  EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_pfn);
  
-@@ -851,6 +862,11 @@
+@@ -851,6 +886,11 @@
  		goto out_put_folio;
  	}
  
-+	if (set_memory_4k((unsigned long)page_address(pfn_to_page(pfn)), 1)) {
++	if (kvm_gmem_split_direct_map_4k(pfn_to_page(pfn))) {
 +		ret = -ENOMEM;
 +		goto out_put_folio;
 +	}
@@ -115,122 +188,439 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  		folio_mark_uptodate(folio);
 --- a/arch/x86/include/asm/tdx.h
 +++ b/arch/x86/include/asm/tdx.h
-@@ -155,6 +155,7 @@
+@@ -155,6 +155,11 @@
  void tdx_guest_keyid_free(unsigned int keyid);
  
  void tdx_quirk_reset_page(struct page *page);
++int set_direct_map_default_global_noflush(struct page *page);
 +int tdx_unshield_private_page(struct page *page);
++void tdx_leak_private_page(struct page *page);
++int tdx_split_direct_map_4k(struct page *page);
++int tdx_reclaim_unshield_page(struct page *page);
  
  struct tdx_td {
  	/* TD root structure: */
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -593,6 +593,30 @@
+ 	}
+ }
+ 
++/*
++ * S-EPT pages leave the direct map after TDH.MEM.SEPT.ADD, which runs under
++ * mmu_lock where a large direct-map leaf cannot be split. Split every object
++ * in the external page-table cache to 4K here, while sleeping is allowed.
++ */
++static int mmu_split_external_spt_cache_4k(struct kvm_vcpu *vcpu)
++{
++	struct kvm_mmu_memory_cache *mc = &vcpu->arch.mmu_external_spt_cache;
++	unsigned int level;
++	int i, r;
++
++	for (i = 0; i < mc->nobjs; i++) {
++		unsigned long addr = (unsigned long)mc->objects[i];
++		pte_t *pte = lookup_address(addr, &level);
++
++		if (pte && level == PG_LEVEL_4K)
++			continue;
++		r = set_memory_4k(addr, 1);
++		if (r)
++			return r;
++	}
++	return 0;
++}
++
+ static int mmu_topup_memory_caches(struct kvm_vcpu *vcpu, bool maybe_indirect)
+ {
+ 	int r;
+@@ -607,6 +631,9 @@
+ 					       PT64_ROOT_MAX_LEVEL);
+ 		if (r)
+ 			return r;
++		r = mmu_split_external_spt_cache_4k(vcpu);
++		if (r)
++			return r;
+ 	}
+ 	r = kvm_mmu_topup_memory_cache(&vcpu->arch.mmu_shadow_page_cache,
+ 				       PT64_ROOT_MAX_LEVEL);
 --- a/arch/x86/kvm/vmx/tdx.c
 +++ b/arch/x86/kvm/vmx/tdx.c
-@@ -1830,6 +1830,14 @@
+@@ -346,9 +346,19 @@
+ 	int r;
  
- 	err = tdh_phymem_page_wbinvd_hkid((u16)kvm_tdx->hkid, page);
+ 	r = __tdx_reclaim_page(page);
+-	if (!r)
+-		tdx_quirk_reset_page(page);
+-	return r;
++	if (r)
++		return r;
++
++	/*
++	 * S-EPT and control pages were removed from the direct map once the
++	 * TDX module took them. Restore the map before the reset helper writes
++	 * through it, and leak the page (caller sees an error) if that fails.
++	 */
++	if (tdx_reclaim_unshield_page(page))
++		return -EIO;
++
++	tdx_quirk_reset_page(page);
++	return 0;
+ }
+ 
+ 
+@@ -599,7 +609,17 @@
+ 	 */
+ 	err = tdh_phymem_page_wbinvd_tdr(&kvm_tdx->td);
  	if (TDX_BUG_ON(err, TDH_PHYMEM_PAGE_WBINVD, kvm))
 +		return;
 +
 +	/*
-+	 * The page is no longer private. Put the direct map back before
-+	 * the reset helper, which uses that map. A failed write-back
-+	 * returned above and left the page unmapped.
++	 * TDR was removed from the direct map after TDH.MNG.CREATE. Restore it
++	 * before the reset and the free. If that fails, leak the page and
++	 * forget it so a second pass does not reclaim it again.
++	 */
++	if (tdx_reclaim_unshield_page(kvm_tdx->td.tdr_page)) {
++		kvm_tdx->td.tdr_page = NULL;
+ 		return;
++	}
+ 
+ 	tdx_quirk_reset_page(kvm_tdx->td.tdr_page);
+ 
+@@ -1801,16 +1821,16 @@
+ 	 * there can't be anything populated in the private EPT.
+ 	 */
+ 	if (KVM_BUG_ON(!is_hkid_assigned(to_kvm_tdx(kvm)), kvm))
+-		return;
++		goto err_leak;
+ 
+ 	/* TODO: handle large pages. */
+ 	if (KVM_BUG_ON(level != PG_LEVEL_4K, kvm))
+-		return;
++		goto err_leak;
+ 
+ 	err = tdh_do_no_vcpus(tdh_mem_range_block, kvm, &kvm_tdx->td, gpa,
+ 			      tdx_level, &entry, &level_state);
+ 	if (TDX_BUG_ON_2(err, TDH_MEM_RANGE_BLOCK, entry, level_state, kvm))
+-		return;
++		goto err_leak;
+ 
+ 	/*
+ 	 * TDX requires TLB tracking before dropping private page.  Do
+@@ -1826,13 +1846,29 @@
+ 	err = tdh_do_no_vcpus(tdh_mem_page_remove, kvm, &kvm_tdx->td, gpa,
+ 			      tdx_level, &entry, &level_state);
+ 	if (TDX_BUG_ON_2(err, TDH_MEM_PAGE_REMOVE, entry, level_state, kvm))
+-		return;
++		goto err_leak;
+ 
+ 	err = tdh_phymem_page_wbinvd_hkid((u16)kvm_tdx->hkid, page);
+ 	if (TDX_BUG_ON(err, TDH_PHYMEM_PAGE_WBINVD, kvm))
++		goto err_leak;
++
++	/*
++	 * The page is no longer private. Restore the direct map (including
++	 * _PAGE_GLOBAL) before the reset helper, which uses that map.
 +	 */
 +	if (tdx_unshield_private_page(page))
  		return;
  
  	tdx_quirk_reset_page(page);
++	return;
++
++err_leak:
++	/*
++	 * Remove or write-back failed: page may remain unmapped in the direct
++	 * map or hold dirty TD-HKID cache lines. Pin it so guest_memfd teardown
++	 * does not return it to the buddy allocator.
++	 */
++	tdx_leak_private_page(page);
+ }
+ 
+ void tdx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
+@@ -2402,6 +2438,9 @@
+ 	tdr_page = alloc_page(GFP_KERNEL_ACCOUNT);
+ 	if (!tdr_page)
+ 		goto free_hkid;
++	/* Split now; the page leaves the direct map after TDH.MNG.CREATE. */
++	if (tdx_split_direct_map_4k(tdr_page))
++		goto free_tdr;
+ 
+ 	kvm_tdx->td.tdcs_nr_pages = tdx_sysinfo->td_ctrl.tdcs_base_size / PAGE_SIZE;
+ 	/* TDVPS = TDVPR(4K page) + TDCX(multiple 4K pages), -1 for TDVPR. */
+@@ -2415,6 +2454,8 @@
+ 		tdcs_pages[i] = alloc_page(GFP_KERNEL_ACCOUNT);
+ 		if (!tdcs_pages[i])
+ 			goto free_tdcs;
++		if (tdx_split_direct_map_4k(tdcs_pages[i]))
++			goto free_tdcs;
+ 	}
+ 
+ 	if (!zalloc_cpumask_var(&packages, GFP_KERNEL))
+@@ -2894,6 +2935,11 @@
+ 	page = alloc_page(GFP_KERNEL_ACCOUNT);
+ 	if (!page)
+ 		return -ENOMEM;
++	/* Split now; the page leaves the direct map after TDH.VP.CREATE. */
++	if (tdx_split_direct_map_4k(page)) {
++		__free_page(page);
++		return -ENOMEM;
++	}
+ 	tdx->vp.tdvpr_page = page;
+ 
+ 	/*
+@@ -2917,6 +2963,10 @@
+ 			goto free_tdcx;
+ 		}
+ 		tdx->vp.tdcx_pages[i] = page;
++		if (tdx_split_direct_map_4k(page)) {
++			ret = -ENOMEM;
++			goto free_tdcx;
++		}
+ 	}
+ 
+ 	err = tdh_vp_create(&kvm_tdx->td, &tdx->vp);
 --- a/arch/x86/virt/vmx/tdx/tdx.c
 +++ b/arch/x86/virt/vmx/tdx/tdx.c
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,11 @@
  #include <linux/suspend.h>
  #include <linux/idr.h>
  #include <linux/kvm_types.h>
 +#include <linux/atomic.h>
++#include <linux/mm.h>
 +#include <linux/proc_fs.h>
 +#include <linux/seq_file.h>
 +#include <linux/set_memory.h>
  #include <asm/page.h>
  #include <asm/special_insns.h>
  #include <asm/msr-index.h>
-@@ -38,6 +42,8 @@
+@@ -38,6 +43,9 @@
  #include <asm/tdx.h>
  #include <asm/cpu_device_id.h>
  #include <asm/processor.h>
++#include <asm/cpufeature.h>
 +#include <asm/pgtable.h>
 +#include <asm/tlbflush.h>
  #include <asm/mce.h>
  #include "tdx.h"
  
-@@ -1516,6 +1522,93 @@
- 	clflush_cache_range(page_to_virt(page), PAGE_SIZE);
+@@ -638,13 +646,20 @@
+  * pages. Typically, any write to the page will convert it from TDX private back
+  * to normal kernel memory. Systems with the X86_BUG_TDX_PW_MCE erratum need to
+  * do the conversion explicitly via MOVDIR64B.
++ *
++ * Run the full-line MOVDIR64B conversion on every CPU that has the
++ * instruction, not only on X86_BUG_TDX_PW_MCE parts. Callers pass only
++ * present direct-map RAM (PAMT on the init error path, or a reclaimed page
++ * whose direct map was restored first).
+  */
++static atomic64_t tdx_reset_movdir64b_ok;
++
+ static void tdx_quirk_reset_paddr(unsigned long base, unsigned long size)
+ {
+ 	const void *zero_page = (const void *)page_address(ZERO_PAGE(0));
+ 	unsigned long phys, end;
+ 
+-	if (!boot_cpu_has_bug(X86_BUG_TDX_PW_MCE))
++	if (!boot_cpu_has(X86_FEATURE_MOVDIR64B))
+ 		return;
+ 
+ 	end = base + size;
+@@ -657,6 +672,7 @@
+ 	 * updated data.
+ 	 */
+ 	mb();
++	atomic64_inc(&tdx_reset_movdir64b_ok);
  }
  
+ void tdx_quirk_reset_page(struct page *page)
+@@ -1514,8 +1530,212 @@
+ static void tdx_clflush_page(struct page *page)
+ {
+ 	clflush_cache_range(page_to_virt(page), PAGE_SIZE);
++}
++
 +/*
-+ * Call only after TDH.MEM.PAGE.ADD or AUG has succeeded, and only for
-+ * that guest page. CLFLUSHOPT is a load and page-faults when the direct
-+ * map is not present, so the flush stays above the unmap. The 4K split
-+ * already happened on a sleepable path. This runs under mmu_lock and
-+ * must not allocate.
++ * Call only after a SEAMCALL that hands the page to the TDX module has
++ * succeeded (TDH.MEM.PAGE.ADD/AUG, TDH.MEM.SEPT.ADD, TDH.MNG.CREATE,
++ * TDH.MNG.ADDCX, TDH.VP.CREATE, TDH.VP.ADDCX), and only for that page.
++ * CLFLUSHOPT requires a present direct-map PTE, so the flush stays above the
++ * unmap. The 4K split already happened on a sleepable path. This can run
++ * under mmu_lock and must not allocate.
 + */
 +static atomic64_t tdx_hide_ok;
 +static atomic64_t tdx_hide_fail;
++static atomic64_t tdx_hide_full_flush;
 +static atomic64_t tdx_unshield_ok;
 +static atomic64_t tdx_unshield_fail;
++static atomic64_t tdx_leak_pinned;
++static atomic64_t tdx_leak_pin_fail;
++static atomic64_t tdx_sept_hide_ok;
++static atomic64_t tdx_sept_hide_fail;
++static atomic64_t tdx_ctrl_hide_ok;
++static atomic64_t tdx_ctrl_hide_fail;
++static atomic64_t tdx_reclaim_unshield_ok;
++static atomic64_t tdx_reclaim_unshield_fail;
 +
-+static bool tdx_direct_leaf_is_4k(unsigned long addr)
++static pte_t *tdx_lookup_4k_leaf(unsigned long addr)
 +{
 +	unsigned int level;
 +	pte_t *pte;
 +
 +	if (!addr)
-+		return false;
++		return NULL;
 +	pte = lookup_address(addr, &level);
-+	return pte && level == PG_LEVEL_4K;
++	if (!pte || level != PG_LEVEL_4K)
++		return NULL;
++	return pte;
 +}
 +
-+static void tdx_hide_private_page(struct page *page)
++void tdx_leak_private_page(struct page *page)
++{
++	if (try_get_page(page))
++		atomic64_inc(&tdx_leak_pinned);
++	else
++		atomic64_inc(&tdx_leak_pin_fail);
++}
++EXPORT_SYMBOL_FOR_KVM(tdx_leak_private_page);
++
++static bool tdx_hide_private_page(struct page *page)
++{
++	unsigned long addr = (unsigned long)page_address(page);
++	pte_t *pte;
++	bool was_global;
++
++	tdx_clflush_page(page);
++	pte = tdx_lookup_4k_leaf(addr);
++	if (!pte) {
++		atomic64_inc(&tdx_hide_fail);
++		return false;
++	}
++	was_global = !!(pte_val(*pte) & _PAGE_GLOBAL);
++	if (set_direct_map_invalid_noflush(page)) {
++		atomic64_inc(&tdx_hide_fail);
++		return false;
++	}
++	if (!was_global && cpu_feature_enabled(X86_FEATURE_PCID) &&
++	    !cpu_feature_enabled(X86_FEATURE_PTI)) {
++		flush_tlb_all();
++		atomic64_inc(&tdx_hide_full_flush);
++	} else {
++		flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
++	}
++	atomic64_inc(&tdx_hide_ok);
++	return true;
++}
++
++/* S-EPT page after TDH.MEM.SEPT.ADD succeeded. Runs under mmu_lock. */
++static void tdx_hide_sept_page(struct page *page)
++{
++	if (tdx_hide_private_page(page))
++		atomic64_inc(&tdx_sept_hide_ok);
++	else
++		atomic64_inc(&tdx_sept_hide_fail);
++}
++
++/* TDR, TDCS, TDVPR or TDCX page after its SEAMCALL succeeded. */
++static void tdx_hide_ctrl_page(struct page *page)
++{
++	if (tdx_hide_private_page(page))
++		atomic64_inc(&tdx_ctrl_hide_ok);
++	else
++		atomic64_inc(&tdx_ctrl_hide_fail);
++}
++
++/*
++ * Split the direct-map leaf of a TD control page or S-EPT page to 4K before
++ * the page is handed to the TDX module. Sleepable context only: the CPA split
++ * allocates a page table with GFP_KERNEL.
++ */
++int tdx_split_direct_map_4k(struct page *page)
 +{
 +	unsigned long addr = (unsigned long)page_address(page);
 +
-+	tdx_clflush_page(page);
-+	if (!tdx_direct_leaf_is_4k(addr)) {
-+		atomic64_inc(&tdx_hide_fail);
-+		return;
-+	}
-+	if (set_direct_map_invalid_noflush(page)) {
-+		atomic64_inc(&tdx_hide_fail);
-+		return;
-+	}
-+	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
-+	atomic64_inc(&tdx_hide_ok);
++	might_sleep();
++	if (tdx_lookup_4k_leaf(addr))
++		return 0;
++	return set_memory_4k(addr, 1);
 +}
++EXPORT_SYMBOL_FOR_KVM(tdx_split_direct_map_4k);
 +
 +int tdx_unshield_private_page(struct page *page)
 +{
 +	unsigned long addr = (unsigned long)page_address(page);
++	pte_t *pte;
 +	int r;
 +
-+	if (!tdx_direct_leaf_is_4k(addr)) {
++	pte = tdx_lookup_4k_leaf(addr);
++	if (!pte) {
++		unsigned int level;
++		pte_t *any = addr ? lookup_address(addr, &level) : NULL;
++
 +		atomic64_inc(&tdx_unshield_fail);
-+		return -EINVAL;
++		if (!any || !pte_present(*any)) {
++			tdx_leak_private_page(page);
++			return -EINVAL;
++		}
++		/* Page stayed mapped on a large leaf (e.g. earlier hide_fail). */
++		return 0;
 +	}
-+	r = set_direct_map_default_noflush(page);
++	r = set_direct_map_default_global_noflush(page);
 +	if (r) {
 +		atomic64_inc(&tdx_unshield_fail);
++		if (!pte_present(*pte))
++			tdx_leak_private_page(page);
 +		return r;
 +	}
-+	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
++	/*
++	 * x86 TLBs do not cache not-present (P=0) translations (Intel SDM
++	 * Vol. 3A 4.10.2.3); no cross-CPU shootdown is needed on NP -> P.
++	 */
 +	atomic64_inc(&tdx_unshield_ok);
 +	return 0;
-+}
+ }
 +EXPORT_SYMBOL_FOR_KVM(tdx_unshield_private_page);
+ 
++/*
++ * TDH.PHYMEM.PAGE.RECLAIM (and, for TDR, the TDR write-back) succeeded on an
++ * S-EPT or control page. Restore its direct map before the MOVDIR64B reset
++ * and before the page is freed. On failure the caller must leak the page.
++ */
++int tdx_reclaim_unshield_page(struct page *page)
++{
++	int r = tdx_unshield_private_page(page);
++
++	if (r)
++		atomic64_inc(&tdx_reclaim_unshield_fail);
++	else
++		atomic64_inc(&tdx_reclaim_unshield_ok);
++	return r;
++}
++EXPORT_SYMBOL_FOR_KVM(tdx_reclaim_unshield_page);
 +
 +static int tdx_direct_map_show(struct seq_file *m, void *v)
 +{
-+	seq_printf(m, "hide_ok %lld\nhide_fail %lld\nunshield_ok %lld\nunshield_fail %lld\n",
-+		   atomic64_read(&tdx_hide_ok), atomic64_read(&tdx_hide_fail),
-+		   atomic64_read(&tdx_unshield_ok), atomic64_read(&tdx_unshield_fail));
++	seq_printf(m,
++		   "hide_ok %lld\nhide_fail %lld\nhide_full_flush %lld\n"
++		   "unshield_ok %lld\nunshield_fail %lld\n"
++		   "leak_pinned %lld\nleak_pin_fail %lld\n"
++		   "sept_hide_ok %lld\nsept_hide_fail %lld\n"
++		   "ctrl_hide_ok %lld\nctrl_hide_fail %lld\n"
++		   "reclaim_unshield_ok %lld\nreclaim_unshield_fail %lld\n"
++		   "reset_movdir64b_ok %lld\n",
++		   atomic64_read(&tdx_hide_ok),
++		   atomic64_read(&tdx_hide_fail),
++		   atomic64_read(&tdx_hide_full_flush),
++		   atomic64_read(&tdx_unshield_ok),
++		   atomic64_read(&tdx_unshield_fail),
++		   atomic64_read(&tdx_leak_pinned),
++		   atomic64_read(&tdx_leak_pin_fail),
++		   atomic64_read(&tdx_sept_hide_ok),
++		   atomic64_read(&tdx_sept_hide_fail),
++		   atomic64_read(&tdx_ctrl_hide_ok),
++		   atomic64_read(&tdx_ctrl_hide_fail),
++		   atomic64_read(&tdx_reclaim_unshield_ok),
++		   atomic64_read(&tdx_reclaim_unshield_fail),
++		   atomic64_read(&tdx_reset_movdir64b_ok));
 +	return 0;
 +}
 +
@@ -256,7 +646,22 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  noinstr u64 tdh_vp_enter(struct tdx_vp *td, struct tdx_module_args *args)
  {
  	args->rcx = td->tdvpr_pa;
-@@ -1548,6 +1641,8 @@
+@@ -1530,9 +1750,13 @@
+ 		.rcx = page_to_phys(tdcs_page),
+ 		.rdx = tdx_tdr_pa(td),
+ 	};
++	u64 ret;
+ 
+ 	tdx_clflush_page(tdcs_page);
+-	return seamcall(TDH_MNG_ADDCX, &args);
++	ret = seamcall(TDH_MNG_ADDCX, &args);
++	if (!ret)
++		tdx_hide_ctrl_page(tdcs_page);
++	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_mng_addcx);
+ 
+@@ -1548,6 +1772,8 @@
  
  	tdx_clflush_page(page);
  	ret = seamcall_ret(TDH_MEM_PAGE_ADD, &args);
@@ -265,7 +670,31 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  
  	*ext_err1 = args.rcx;
  	*ext_err2 = args.rdx;
-@@ -1598,6 +1693,8 @@
+@@ -1567,6 +1793,8 @@
+ 
+ 	tdx_clflush_page(page);
+ 	ret = seamcall_ret(TDH_MEM_SEPT_ADD, &args);
++	if (!ret)
++		tdx_hide_sept_page(page);
+ 
+ 	*ext_err1 = args.rcx;
+ 	*ext_err2 = args.rdx;
+@@ -1581,9 +1809,13 @@
+ 		.rcx = page_to_phys(tdcx_page),
+ 		.rdx = vp->tdvpr_pa,
+ 	};
++	u64 ret;
+ 
+ 	tdx_clflush_page(tdcx_page);
+-	return seamcall(TDH_VP_ADDCX, &args);
++	ret = seamcall(TDH_VP_ADDCX, &args);
++	if (!ret)
++		tdx_hide_ctrl_page(tdcx_page);
++	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_vp_addcx);
+ 
+@@ -1598,6 +1830,8 @@
  
  	tdx_clflush_page(page);
  	ret = seamcall_ret(TDH_MEM_PAGE_AUG, &args);
@@ -274,3 +703,33 @@ set_direct_map_default_noflush() and flush_tlb_kernel_range() are exported.
  
  	*ext_err1 = args.rcx;
  	*ext_err2 = args.rdx;
+@@ -1639,9 +1873,13 @@
+ 		.rcx = tdx_tdr_pa(td),
+ 		.rdx = hkid,
+ 	};
++	u64 ret;
+ 
+ 	tdx_clflush_page(td->tdr_page);
+-	return seamcall(TDH_MNG_CREATE, &args);
++	ret = seamcall(TDH_MNG_CREATE, &args);
++	if (!ret)
++		tdx_hide_ctrl_page(td->tdr_page);
++	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_mng_create);
+ 
+@@ -1651,9 +1889,13 @@
+ 		.rcx = vp->tdvpr_pa,
+ 		.rdx = tdx_tdr_pa(td),
+ 	};
++	u64 ret;
+ 
+ 	tdx_clflush_page(vp->tdvpr_page);
+-	return seamcall(TDH_VP_CREATE, &args);
++	ret = seamcall(TDH_VP_CREATE, &args);
++	if (!ret)
++		tdx_hide_ctrl_page(vp->tdvpr_page);
++	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_vp_create);
+ 
