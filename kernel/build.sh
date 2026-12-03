@@ -11,20 +11,20 @@
 #
 # Settings are environment variables:
 #
-#   SOURCE_VERSION  Ubuntu source version to build     default 7.0.0-43.43
-#   ABI             number in the new kernel's name    default 41, which
-#                   gives 7.0.0-41-generic
+#   SOURCE_VERSION  Ubuntu source version to build     default 7.0.0-44.44
+#   ABI             number in the new kernel's name    default 39, which
+#                   gives 7.0.0-39-generic
 #   JOBS            parallel compile jobs              default: every CPU
 set -euo pipefail
 
-SOURCE_VERSION=${SOURCE_VERSION:-7.0.0-43.43}
-ABI=${ABI:-41}
+SOURCE_VERSION=${SOURCE_VERSION:-7.0.0-44.44}
+ABI=${ABI:-39}
 JOBS=${JOBS:-$(nproc)}
 
 # The .dsc of the version the patch was written for. A .dsc lists the
 # checksums of the other source files, so this one hash covers all of them.
-PINNED_VERSION=7.0.0-43.43
-PINNED_DSC_SHA256=05f8e99d36d8e532278720feef0cba5dce8d0d56162daf00f95daca7b4335628
+PINNED_VERSION=7.0.0-44.44
+PINNED_DSC_SHA256=5e117ef9142bb272825dc10f0abab822d1d0cfb744de91d062ddbab725851986
 
 say() { echo "==> $*"; }
 die() { echo "build.sh: $*" >&2; exit 1; }
@@ -35,7 +35,7 @@ work=${1:-$PWD/build}
 
 [ -f "$patch_file" ] || die "tdx-direct-map.patch has to be next to this script"
 [[ $SOURCE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.([0-9]+)$ ]] ||
-	die "SOURCE_VERSION has to look like 7.0.0-43.43"
+	die "SOURCE_VERSION has to look like 7.0.0-44.44"
 upstream=${BASH_REMATCH[1]}
 stock_abi=${BASH_REMATCH[2]}
 upload=${BASH_REMATCH[3]}
@@ -200,8 +200,27 @@ modules=$work/linux-modules-${release}_${new_version}_amd64.deb
 
 # grep -c reads to the end of its input, so the pipe never closes early.
 in_modules() { dpkg-deb --fsys-tarfile "$modules" | tar -xO "./boot/$1-$release"; }
-in_modules System.map | grep -c ' tdx_hide_ok$' >/dev/null ||
-	die "the kernel that was built does not contain the patch"
+for sym in \
+	tdx_hide_ok \
+	tdx_hide_fail \
+	tdx_hide_full_flush \
+	tdx_unshield_ok \
+	tdx_unshield_fail \
+	tdx_leak_pinned \
+	tdx_leak_pin_fail \
+	tdx_sept_hide_ok \
+	tdx_sept_hide_fail \
+	tdx_ctrl_hide_ok \
+	tdx_ctrl_hide_fail \
+	tdx_reclaim_unshield_ok \
+	tdx_reclaim_unshield_fail \
+	tdx_reset_movdir64b_ok \
+	tdx_split_direct_map_4k \
+	tdx_reclaim_unshield_page \
+	set_direct_map_default_global_noflush; do
+	in_modules System.map | grep -c " ${sym}\$" >/dev/null ||
+		die "the kernel that was built is missing ${sym} from the patch"
+done
 for symbol in CONFIG_INTEL_TDX_HOST=y CONFIG_KVM_INTEL_TDX=y; do
 	in_modules config | grep -c -x "$symbol" >/dev/null ||
 		die "the kernel that was built has no $symbol"
