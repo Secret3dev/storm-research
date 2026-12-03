@@ -216,7 +216,9 @@ for sym in \
 	tdx_reclaim_unshield_fail \
 	tdx_reset_movdir64b_ok \
 	tdx_split_direct_map_4k \
+	tdx_unshield_private_page \
 	tdx_reclaim_unshield_page \
+	tdx_leak_private_page \
 	set_direct_map_default_global_noflush; do
 	in_modules System.map | grep -c " ${sym}\$" >/dev/null ||
 		die "the kernel that was built is missing ${sym} from the patch"

@@ -8,32 +8,32 @@ We bought a Xeon 6746E to run confidential VMs. 112 cores, TDX, the works.
 
 Turns out one VM reading one bad 64-byte line of memory makes the whole box eat 2,000 SMIs a second, on every core, until something stops it. And killing that VM to make it stop resets the server. We know because it did that to us four times.
 
-We went looking for the fix. Nothing from Intel, nothing in the kernel, and the internet has apparently never heard of this. So we wrote our own: a guard that freezes the VM before it drags the host down with it, and a kernel patch that stops the host kernel from ever touching TDX private memory.
+We went looking for the fix. Nothing from Intel, nothing in the kernel, and the internet has apparently never heard of this. So we wrote our own: a guard that freezes the VM before it drags the host down with it, and a kernel patch that stops the host kernel from mapping TDX private memory in its direct map.
 
-**Update (2026-12-03): Confirmed working.** The direct-map kernel patch stopped the runtime SMI storms completely — 9+ consecutive days of production TDX load with **zero storms**, where stock kernels hit a storm between 4 minutes and 22.5 hours after every boot. **v3** (built on Ubuntu `linux` `7.0.0-44.44`) now closes the remaining teardown gaps as well, hiding Secure EPT and TD control pages alongside guest RAM and enabling full-line `MOVDIR64B` cache-line resets on reclaim.
+**Update (2026-12-03): Direct-map shielding confirmed working against runtime SMI storms.** Across 9 consecutive days of continuous multi-TD load (2026-11-24 – 2026-12-03, starting on `v1` and moving to `v2`), the patched host saw **zero runtime SMI storms**, compared to a storm every 4 minutes to 22.5 hours on stock kernels. **`v3`** (targeting Ubuntu `linux` `7.0.0-44.44`) extends direct-map hiding to Secure EPT and TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`), fixes both `v1` gaps, and enables `MOVDIR64B` reset on reclaim as defense in depth.
 
 ## What is here
 
 | | What it does | State |
 |---|---|---|
 | [`guard/`](guard/) | A small service. It notices the storm, finds the guest that drives it and pauses that one guest. The host and the other guests keep running | Confirmed working. It has ended every storm it has met, each by pausing one guest |
-| [`kernel/`](kernel/) | A host kernel patch (`v3`) and build script for Ubuntu 26.04 (`7.0.0-44.44`). While a TDX guest owns a page — guest RAM, Secure EPT, or TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`) — the host kernel has no direct-map entry for it, and every reclaimed page is reset with `MOVDIR64B` before reuse | **Confirmed working.** 9+ days of zero SMI storms on v2; v3 closes the Secure EPT, TD control-page, and `MOVDIR64B` teardown gaps. See [Results](#results-confirmed-working) |
+| [`kernel/`](kernel/) | A host kernel patch (`v3`) and build script for Ubuntu 26.04 (`7.0.0-44.44`). While a TDX guest or the TDX module owns a page — guest RAM, Secure EPT, or TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`) — the host kernel has no direct-map entry for it, and reclaimed pages are reset with `MOVDIR64B` before reuse | **Direct-map shielding confirmed working** against runtime SMI storms (9 days, 0 storms on `v1`/`v2`). **`v3`** booted and verified live across all 14 counters including teardown reclaims (`0` failures); long-run teardown soak is ongoing. See [Results](#results-confirmed-working) |
 
-The guard contains any fault that still occurs. The kernel patch removes the direct-map path that was poisoning guest memory. They are meant to run together.
+The guard contains any storm that still occurs. The kernel patch removes the direct-map path that was corrupting guest memory. They are meant to run together.
 
 ## The fault
 
 Intel TDX runs a virtual machine whose memory the host cannot read. Such a guest is called a TD here.
 
-1. **A line of TD memory gets damaged.** Something on the host writes into a TD's private memory through the host kernel's direct map. The write uses the host key instead of the TD's private key, so the 64-byte line is marked poisoned. The damage always lands at offset `0x000` (the first 64-byte line of a 4 KiB page) during heavy disk, network, or guest-lifecycle activity. → the [kernel patch](kernel/)
+1. **A line of TD memory gets damaged.** Something on the host writes (or writes back a dirty cache line) into a TD's private memory using the host key instead of the TD's private key. That clears the TD-owner bit and marks the 64-byte line poisoned. The damage consistently lands at offset `0x000` (the first 64-byte line of a 4 KiB page) during busy disk, network, or guest-lifecycle activity. → the [kernel patch](kernel/)
 2. **The guest reads the line and the host stalls.** The read should end in a machine check that stops one guest. On this CPU and firmware it becomes a system-management interrupt (SMI) instead, the guest is sent straight back to retry the read, and the loop runs about 2,000 times a second. Every round stops every CPU. → the [guard](guard/)
-3. **The guest cannot be cleaned up.** Stopping or killing a guest with a poisoned private or control page causes the TDX module in SEAM mode to hit that poisoned line during teardown, triggering a fatal host machine check (`CATERR`) that resets the entire machine.
+3. **The guest cannot be cleaned up.** Stopping or killing a guest that has entered the storm loop — or tearing down guests rapidly after suspected line poisoning — has reset the whole machine. A guest caught in an SMI storm stays paused until the host is power-cycled.
 
 **What the CPU is missing.** Intel's condition for turning machine checks into SMIs on a TDX host is a CPU capability called `SEAM_NR`, bit 12 of `IA32_MCG_CAP`. The Xeon 6746E does not report it: `rdmsr -p 0 0x179` prints `f000c20`, and bit 12 (`0x1000`) is clear. The firmware turns the SMI mode on anyway. So a machine check inside a guest arrives as a plain SMI with no failure flag, the TDX module reports success, and the kernel sends the guest back in to read the same line again.
 
 The whole chain in step 2 is written out in the [guard's README](guard/README.md#the-problem).
 
-## Exactly what the v3 kernel patch does
+## Exactly what the `v3` kernel patch does
 
 While a TDX guest or the TDX module owns a page, the host kernel has **no present mapping** for it in the direct map:
 
@@ -41,21 +41,21 @@ While a TDX guest or the TDX module owns a page, the host kernel has **no presen
    - Guest private RAM in `guest_memfd` (`kvm_gmem_get_pfn`, `__kvm_gmem_populate`), with a fast-path check so already-4 KiB pages skip the global page-attribute lock.
    - Secure EPT (`S-EPT`) page-table pages in `mmu_topup_memory_caches()` (`mmu_external_spt_cache`).
    - TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`) immediately after `alloc_page()` in KVM's TD and vCPU init paths.
-2. **Hides every owned page immediately after the TDX SEAMCALL succeeds** (`TDH.MEM.PAGE.ADD`, `TDH.MEM.PAGE.AUG`, `TDH.MEM.SEPT.ADD`, `TDH.MNG.CREATE`, `TDH.MNG.ADDCX`, `TDH.VP.CREATE`, `TDH.VP.ADDCX`): flushes cache lines while still mapped (`CLFLUSHOPT`), clears the 4 KiB direct-map PTE (`P=0`), and flushes the kernel TLB across all CPUs (falling back to `flush_tlb_all()` if `_PAGE_GLOBAL` is absent so PCID-tagged entries are never left behind). Failed SEAMCALLs leave the page mapped.
-3. **Restores cleanly on reclaim, or leaks safely on error:** When a guest private page, Secure EPT page, or TD control page (including `TDR` after `TDH.PHYMEM.PAGE.WBINVD`) is reclaimed, the patch restores its 4 KiB direct-map PTE with `_PAGE_PRESENT | _PAGE_RW | _PAGE_GLOBAL` in a single CPA call before resetting or freeing it. If reclaim or restore fails, the page is pinned with an extra reference and intentionally leaked — it is **never** wiped or returned to the buddy allocator while unmapped.
-4. **Runs `MOVDIR64B` wipe on every CPU with `X86_FEATURE_MOVDIR64B`:** Upstream Linux 7.0 only runs `tdx_quirk_reset_paddr()` on CPUs carrying `X86_BUG_TDX_PW_MCE` (Sapphire Rapids / Emerald Rapids), skipping Xeon 6746E (Sierra Forest). v3 enables the full 64-byte `MOVDIR64B` write-conversion on reclaim for every CPU with `MOVDIR64B`, clearing TD ownership/poison without reading the old cache line before host reuse.
-5. **Exposes 14 live health counters** in `/proc/tdx_direct_map` (`hide_ok`, `hide_fail`, `hide_full_flush`, `unshield_ok`, `unshield_fail`, `leak_pinned`, `leak_pin_fail`, `sept_hide_ok`, `sept_hide_fail`, `ctrl_hide_ok`, `ctrl_hide_fail`, `reclaim_unshield_ok`, `reclaim_unshield_fail`, `reset_movdir64b_ok`).
+2. **Hides every owned page immediately after the TDX SEAMCALL succeeds** (`TDH.MEM.PAGE.ADD`, `TDH.MEM.PAGE.AUG`, `TDH.MEM.SEPT.ADD`, `TDH.MNG.CREATE`, `TDH.MNG.ADDCX`, `TDH.VP.CREATE`, `TDH.VP.ADDCX`): flushes cache lines while still mapped (`CLFLUSHOPT` faults if unmapped), clears the 4 KiB direct-map PTE (`P=0`), and flushes the kernel TLB across all CPUs (falling back to `flush_tlb_all()` if `_PAGE_GLOBAL` is absent so PCID-tagged entries are never left behind). Failed SEAMCALLs leave the page mapped.
+3. **Restores cleanly on reclaim, or leaks safely on error:** When a guest private page, Secure EPT page, or TD control page (including `TDR` after `TDH.PHYMEM.PAGE.WBINVD`) is reclaimed, the patch restores its 4 KiB direct-map PTE with `_PAGE_PRESENT | _PAGE_RW | _PAGE_GLOBAL` in a single CPA update (with no TLB shootdown on NP→P) before resetting or freeing it. If reclaim or restore fails, the page is pinned with an extra reference and intentionally leaked — it is **never** wiped or returned to the buddy allocator while unmapped.
+4. **Runs `MOVDIR64B` wipe on every CPU with `X86_FEATURE_MOVDIR64B` (defense in depth):** Upstream Linux 7.0 only runs `tdx_quirk_reset_paddr()` on CPUs carrying `X86_BUG_TDX_PW_MCE` (Sapphire Rapids / Emerald Rapids), skipping Xeon 6746E (Sierra Forest). `v3` enables the full 64-byte `MOVDIR64B` write-conversion on reclaim for every CPU with `MOVDIR64B` so reclaimed cache lines are overwritten cleanly back to host ownership before reuse.
+5. **Exposes 14 live counters** in `/proc/tdx_direct_map` (`hide_ok`, `hide_fail`, `hide_full_flush`, `unshield_ok`, `unshield_fail`, `leak_pinned`, `leak_pin_fail`, `sept_hide_ok`, `sept_hide_fail`, `ctrl_hide_ok`, `ctrl_hide_fail`, `reclaim_unshield_ok`, `reclaim_unshield_fail`, `reset_movdir64b_ok`).
 
 Full technical breakdown and exact file list are in [`kernel/README.md`](kernel/README.md).
 
 ## Is a host affected?
 
-Everything here was found and confirmed on this platform:
+Everything here was found and tested on this platform:
 
 | | |
 |---|---|
 | CPU | Intel Xeon 6746E (Sierra Forest), one socket, 112 cores |
-| Host OS | Ubuntu 26.04 LTS, kernel `7.0.0-44.44` (v3) |
+| Host OS | Ubuntu 26.04 LTS, kernel `7.0.0-44.44` (`v3`) |
 | TDX module | 1.5.36 |
 | Guests | QEMU 10.2 |
 
@@ -101,40 +101,49 @@ Nothing is replaced, and the host keeps starting Ubuntu's stock `7.0.0-44-generi
 
 ## Results (confirmed working)
 
-### 1. Direct-map shielding eliminated runtime SMI storms (`v2`, 2026-11-24 – 2026-12-03)
+### 1. Direct-map shielding eliminated runtime SMI storms (`v1` / `v2`, 2026-11-24 – 2026-12-03)
 
-On the six boots before the direct-map patch, the first SMI storm hit between **4 minutes and 22.5 hours** after boot. After deploying direct-map shielding (`v2`, which hid guest private RAM and fixed v1's leak/PCID gaps):
+On the six boots before direct-map shielding, the first runtime SMI storm arrived between **4 minutes and 22.5 hours** after boot. After booting the first direct-map patch (`v1`) on **2026-11-24** and upgrading to `v2` on **2026-12-02** (which added safe leak-on-failure, `_PAGE_GLOBAL` restore, and a fast-path 4 KiB check on `7.0.0-44.44`):
 
-- **9 consecutive days** under continuous multi-TD production workload across dozens of guest starts and stops.
+- **9 consecutive days** of continuous multi-TD production workload across dozens of guest starts and stops.
 - **0 runtime SMI storms.**
-- **0 host page-fault oopses** and **0 hide/unshield failures.**
+- **0 host kernel page-fault oopses** and **0 hide/unshield failures.**
 
-### 2. Why `v3` closes the remaining teardown path (2026-12-03)
+### 2. Teardown machine check on `v2` that motivated `v3` (2026-12-03)
 
-During rapid back-to-back TD teardowns on `v2`, a single host machine check (`MC3_STATUS=0xbd80000000070135`: uncorrectable poisoned data write in SEAM mode under the tearing-down TD's private KeyID at page offset `0x000`) exposed the two paths `v2` intentionally left uncovered:
+During four rapid back-to-back TD teardowns on `v2` (2026-12-03), the host hit a single unrecoverable machine check (`CATERR`) and reset. The processor crash log recorded `MC3_STATUS=0xbd80000000070135` (`VAL=1, UC=1, EN=1, MISCV=1, ADDRV=1, S=1, AR=1`, `MSCOD=0x0007` poisoned data consumed, `MCACOD=0x0135` L1 data write) with `MC3_ADDR` carrying the tearing-down TD's private KeyID at page offset `0x000`, and zero memory-channel/DIMM errors.
 
-1. Secure EPT (`TDH.MEM.SEPT.ADD`) and TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`) were still writable on the host direct map.
+`v2` intentionally left two areas uncovered:
+
+1. Secure EPT (`TDH.MEM.SEPT.ADD`) and TD control pages (`TDR`, `TDCS`, `TDVPR`, `TDCX`) remained writable on the host direct map.
 2. Linux 7.0 skips `tdx_quirk_reset_paddr()` (`MOVDIR64B` wipe on reclaim) on Xeon 6746E (Sierra Forest) because `X86_BUG_TDX_PW_MCE` is gated to Sapphire Rapids / Emerald Rapids.
+
+`v3` hides Secure EPT and TD control pages from the host direct map (closing the exposed direct-map window during guest lifetime and teardown) and enables `MOVDIR64B` wipe on reclaim as defense in depth.
 
 ### 3. Live `v3` verification (`7.0.0-39-generic`, 2026-12-03)
 
-Booted cleanly on the Xeon 6746E host with 8 concurrent TDX guests running live traffic:
+Booted cleanly on the Xeon 6746E host with 8 concurrent TDX guests running live workload, followed by **8 consecutive live TD teardowns and recreations** with zero CATERR resets, zero SMI storms, and zero counter failures:
 
-| Counter / Check | Observed (`v3`) |
-|---|---|
-| Running kernel | `7.0.0-39-generic` (patched from Ubuntu `7.0.0-44.44`) |
-| Concurrent TDX guests booted | 8 / 8 healthy |
-| Guest private pages hidden (`hide_ok` / `hide_fail`) | 7,637,750 / 0 |
-| Guest private pages restored (`unshield_ok` / `unshield_fail`) | 2,254,968 / 0 |
-| Secure EPT pages hidden (`sept_hide_ok` / `sept_hide_fail`) | 14,929 / 0 |
-| TD control pages hidden (`ctrl_hide_ok` / `ctrl_hide_fail`) | 267 / 0 |
-| `MOVDIR64B` full-line resets (`reset_movdir64b_ok`) | 2,254,968 |
-| Leaked / failed reclaim unshields (`leak_pinned` / `reclaim_unshield_fail`) | 0 / 0 |
-| SMI storms / host errors | 0 / 0 |
+| Counter / Check | Observed (`v3`) | Notes |
+|---|---|---|
+| Running kernel | `7.0.0-39-generic` | Patched from Ubuntu `7.0.0-44.44` |
+| Concurrent TDX guests booted | 8 / 8 healthy | |
+| Total pages hidden (`hide_ok` / `hide_fail`) | 12,267,574 / 0 | Includes guest RAM + S-EPT + TD control |
+| — Secure EPT subset (`sept_hide_ok` / `sept_hide_fail`) | 23,985 / 0 | Subset of `hide_ok` |
+| — TD control subset (`ctrl_hide_ok` / `ctrl_hide_fail`) | 503 / 0 | Subset of `hide_ok` |
+| — Full TLB flush fallbacks (`hide_full_flush`) | 287 | Non-global PTE fallback |
+| Total pages restored (`unshield_ok` / `unshield_fail`) | 6,783,374 / 0 | Includes guest RAM + S-EPT + TD control |
+| — S-EPT & control reclaim (`reclaim_unshield_ok` / `fail`) | 11,072 / 0 | Subset of `unshield_ok` while `hide_fail == 0` |
+| `MOVDIR64B` resets (`reset_movdir64b_ok`) | 6,783,374 | Full-line writes on reclaim |
+| Leaked pages (`leak_pinned` / `leak_pin_fail`) | 0 / 0 | |
+| Runtime SMI storms / host errors | 0 / 0 | |
+
+All normal-path `v3` counters (including guest RAM, S-EPT/control hiding, teardown reclaim unshielding, and `MOVDIR64B` resets) are active with zero failure or leak counts; long-term soak across repeated teardowns is ongoing.
 
 ## What is still open
 
-- **Exact microarchitectural source of the direct-map line corruption.** Removing direct-map mappings stopped the storms without producing a host kernel oops — consistent with speculative / hardware prefetcher or silent direct-map side effects rather than an explicit software store.
+- **Exact source of the direct-map write.** Removing direct-map mappings stopped the runtime SMI storms without producing a host kernel oops. What originally issued the host-key write or dirty cache-line write-back through the direct map (for example, a path that handles `-EFAULT` cleanly without oopsing, or a silent hardware write-back of a host-mapped line) remains unknown.
+- **Long-term `v3` teardown soak.** `v3` closes the Secure EPT and TD control-page direct-map gap and verified cleanly on boot and reclaim (8/8 consecutive live TD teardowns cleanly passed, `reclaim_unshield_ok: 11,072`, `0` failures), but multi-week soak across many teardowns is still underway.
 - **The firmware SMI loop itself.** If a line is ever damaged outside the direct map (for example by DMA or firmware), a CPU without `SEAM_NR` still turns a guest poison read into an SMI storm. Keep the [guard](guard/) running alongside the patched kernel.
 
 ## License
