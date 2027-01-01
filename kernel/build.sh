@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Ubuntu 26.04's kernel with tdx-direct-map.patch applied.
+# Build Ubuntu 26.04's kernel with tdx-direct-map.patch (v4) applied.
 #
 #   ./build.sh [WORKDIR]
 #
@@ -12,13 +12,13 @@
 # Settings are environment variables:
 #
 #   SOURCE_VERSION  Ubuntu source version to build     default 7.0.0-44.44
-#   ABI             number in the new kernel's name    default 39, which
-#                   gives 7.0.0-39-generic
+#   ABI             number in the new kernel's name    default 38, which
+#                   gives 7.0.0-38-generic
 #   JOBS            parallel compile jobs              default: every CPU
 set -euo pipefail
 
 SOURCE_VERSION=${SOURCE_VERSION:-7.0.0-44.44}
-ABI=${ABI:-39}
+ABI=${ABI:-38}
 JOBS=${JOBS:-$(nproc)}
 
 # The .dsc of the version the patch was written for. A .dsc lists the
@@ -103,13 +103,17 @@ if ! unmet=$(dpkg-checkbuilddeps -B 2>&1); then
     sudo apt-get build-dep -y --arch-only $work/$dsc"
 fi
 
-if grep -q tdx_hide_private_page arch/x86/virt/vmx/tdx/tdx.c; then
-	say "the patch is already applied"
+if grep -q tdx_pool_try_divert_free arch/x86/virt/vmx/tdx/tdx.c; then
+	say "the v4 patch is already applied"
+	patch -R --dry-run -F 0 -p1 <"$patch_file" >/dev/null ||
+		die "an older or modified v4 patch is already applied in $tree; use a fresh work directory"
+elif grep -q tdx_hide_private_page arch/x86/virt/vmx/tdx/tdx.c; then
+	die "$tree already has an earlier direct-map patch applied; use a fresh work directory (v4 applies to clean $PINNED_VERSION)"
 else
 	say "applying the patch"
-	patch -p1 --dry-run <"$patch_file" >/dev/null ||
+	patch -p1 --dry-run -F 0 <"$patch_file" >/dev/null ||
 		die "the patch does not apply to linux $SOURCE_VERSION. It was written for $PINNED_VERSION"
-	patch -p1 <"$patch_file"
+	patch -p1 -F 0 <"$patch_file"
 fi
 
 # Ubuntu takes the number in the kernel's name from the first line of the
@@ -128,8 +132,10 @@ cp debian.master/changelog debian/changelog
 chmod a+x debian/rules debian/scripts/* debian/scripts/misc/* || true
 
 # Debug info is the long part of an Ubuntu kernel build, and nothing here
-# needs it. Ubuntu keeps the configuration in an annotations file; this
-# turns the debug-info symbols off for amd64 and changes nothing else.
+# needs it. CONFIG_DEBUG_PAGEALLOC must also stay disabled because v4 keeps
+# pre-shielded pool pages unmapped (P=0) in the direct map. Ubuntu keeps the
+# configuration in an annotations file; this updates those amd64 entries and
+# changes nothing else.
 python3 - debian.master/config/annotations <<'PY'
 import pathlib
 import sys
@@ -142,6 +148,7 @@ want = {
     "CONFIG_DEBUG_INFO_COMPRESSED_NONE": "n",
     "CONFIG_DEBUG_INFO_DWARF5": "n",
     "CONFIG_GDB_SCRIPTS": "n",
+    "CONFIG_DEBUG_PAGEALLOC": "n",
     "CONFIG_DEBUG_INFO_NONE": "y",
 }
 seen = set()
@@ -219,7 +226,21 @@ for sym in \
 	tdx_unshield_private_page \
 	tdx_reclaim_unshield_page \
 	tdx_leak_private_page \
-	set_direct_map_default_global_noflush; do
+	set_direct_map_default_global_noflush \
+	tdx_pool_active \
+	tdx_pool_alloc_page \
+	tdx_pool_put_clean_page \
+	tdx_pool_try_divert_free \
+	tdx_pfn_is_shielded \
+	tdx_pfn_is_in_seam \
+	tdx_clear_page_in_seam \
+	tdx_pool_free_pages \
+	tdx_pool_hit \
+	tdx_pool_fallback_v3 \
+	tdx_pool_refill_pages \
+	tdx_pool_scrub_pages \
+	tdx_pool_shrink_restored \
+	tdx_in_seam_quarantined; do
 	in_modules System.map | grep -c " ${sym}\$" >/dev/null ||
 		die "the kernel that was built is missing ${sym} from the patch"
 done
@@ -227,6 +248,9 @@ for symbol in CONFIG_INTEL_TDX_HOST=y CONFIG_KVM_INTEL_TDX=y; do
 	in_modules config | grep -c -x "$symbol" >/dev/null ||
 		die "the kernel that was built has no $symbol"
 done
+if in_modules config | grep -c -x "CONFIG_DEBUG_PAGEALLOC=y" >/dev/null; then
+	die "the kernel that was built has CONFIG_DEBUG_PAGEALLOC=y (incompatible with the v4 pre-shielded pool)"
+fi
 
 echo
 say "built $release. Install these two, the modules first:"
