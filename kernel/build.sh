@@ -1,25 +1,28 @@
 #!/bin/bash
-# Build Ubuntu 26.04's kernel with tdx-direct-map.patch (v4) applied.
+# Build Ubuntu 26.04's kernel with the storm-research v5 modular TDX host
+# kernel patch set applied (default ABI=37 -> 7.0.0-37-generic).
 #
 #   ./build.sh [WORKDIR]
 #
 # Run it on Ubuntu 26.04, amd64. It downloads Ubuntu's linux source, applies
-# the patch, and builds two packages that install beside the stock kernel.
-# It installs nothing and never asks for root. A second run goes on from
-# where the first one stopped. WORKDIR defaults to ./build and needs about
-# 10 GB.
+# tdx-direct-map.patch (or patches/0001..0006 when USE_PATCH_SERIES=1), and
+# builds two packages that install beside the stock kernel. It installs
+# nothing and never asks for root. A second run goes on from where the first
+# one stopped. WORKDIR defaults to ./build and needs about 10 GB.
 #
 # Settings are environment variables:
 #
-#   SOURCE_VERSION  Ubuntu source version to build     default 7.0.0-44.44
-#   ABI             number in the new kernel's name    default 38, which
-#                   gives 7.0.0-38-generic
-#   JOBS            parallel compile jobs              default: every CPU
+#   SOURCE_VERSION    Ubuntu source version to build     default 7.0.0-44.44
+#   ABI               number in the new kernel's name    default 37, which
+#                     gives 7.0.0-37-generic
+#   JOBS              parallel compile jobs              default: every CPU
+#   USE_PATCH_SERIES  1 to apply patches/0001..0006      default: 0 (unified)
 set -euo pipefail
 
 SOURCE_VERSION=${SOURCE_VERSION:-7.0.0-44.44}
-ABI=${ABI:-38}
+ABI=${ABI:-37}
 JOBS=${JOBS:-$(nproc)}
+USE_PATCH_SERIES=${USE_PATCH_SERIES:-0}
 
 # The .dsc of the version the patch was written for. A .dsc lists the
 # checksums of the other source files, so this one hash covers all of them.
@@ -31,9 +34,23 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 patch_file=$here/tdx-direct-map.patch
+patches_dir=$here/patches
+series=(
+	0001-tdx-direct-map-shield-pool-v4.patch
+	0002-tdx-pool-refill-hysteresis.patch
+	0003-tdx-pool-sept-ctrl-zero-ipi.patch
+	0004-kvm-mem-attr-maple-tree.patch
+	0005-kvm-tdx-2m-sept-bimodal-pool.patch
+	0006-kvm-tdx-batch-init-mem-region.patch
+)
 work=${1:-$PWD/build}
 
 [ -f "$patch_file" ] || die "tdx-direct-map.patch has to be next to this script"
+if [ "$USE_PATCH_SERIES" = 1 ]; then
+	for p in "${series[@]}"; do
+		[ -f "$patches_dir/$p" ] || die "missing modular patch: $patches_dir/$p"
+	done
+fi
 [[ $SOURCE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.([0-9]+)$ ]] ||
 	die "SOURCE_VERSION has to look like 7.0.0-44.44"
 upstream=${BASH_REMATCH[1]}
@@ -103,17 +120,38 @@ if ! unmet=$(dpkg-checkbuilddeps -B 2>&1); then
     sudo apt-get build-dep -y --arch-only $work/$dsc"
 fi
 
-if grep -q tdx_pool_try_divert_free arch/x86/virt/vmx/tdx/tdx.c; then
-	say "the v4 patch is already applied"
+if grep -q tdx_pool_alloc_folio_2m arch/x86/virt/vmx/tdx/tdx.c; then
+	say "the v5 patch is already applied"
 	patch -R --dry-run -F 0 -p1 <"$patch_file" >/dev/null ||
-		die "an older or modified v4 patch is already applied in $tree; use a fresh work directory"
-elif grep -q tdx_hide_private_page arch/x86/virt/vmx/tdx/tdx.c; then
-	die "$tree already has an earlier direct-map patch applied; use a fresh work directory (v4 applies to clean $PINNED_VERSION)"
+		die "an older or modified v5 patch is already applied in $tree; use a fresh work directory"
+elif grep -qE 'tdx_pool_try_divert_free|tdx_hide_private_page' arch/x86/virt/vmx/tdx/tdx.c; then
+	die "$tree already has an earlier direct-map patch applied; use a fresh work directory (v5 applies to clean $PINNED_VERSION)"
 else
-	say "applying the patch"
-	patch -p1 --dry-run -F 0 <"$patch_file" >/dev/null ||
-		die "the patch does not apply to linux $SOURCE_VERSION. It was written for $PINNED_VERSION"
-	patch -p1 -F 0 <"$patch_file"
+	if [ "$USE_PATCH_SERIES" = 1 ]; then
+		say "verifying modular v5 patch series (0001..0006) in a temporary staging copy"
+		stage=$(mktemp -d)
+		trap 'rm -rf "$stage"' EXIT
+		while IFS= read -r rel; do
+			mkdir -p "$stage/$(dirname -- "$rel")"
+			cp "$rel" "$stage/$rel"
+		done < <(awk '/^\+\+\+ b\// {print substr($2, 3)}' "$patches_dir"/000*.patch | sort -u)
+		for p in "${series[@]}"; do
+			(cd "$stage" && patch -p1 -F 0 <"$patches_dir/$p" >/dev/null) ||
+				die "modular patch $p does not apply cleanly to linux $SOURCE_VERSION"
+		done
+		rm -rf "$stage"
+		trap - EXIT
+		say "applying modular v5 patch series (0001..0006)"
+		for p in "${series[@]}"; do
+			say "  applying $p"
+			patch -p1 -F 0 <"$patches_dir/$p"
+		done
+	else
+		say "applying unified v5 patch"
+		patch -p1 --dry-run -F 0 <"$patch_file" >/dev/null ||
+			die "the patch does not apply to linux $SOURCE_VERSION. It was written for $PINNED_VERSION"
+		patch -p1 -F 0 <"$patch_file"
+	fi
 fi
 
 # Ubuntu takes the number in the kernel's name from the first line of the
@@ -132,7 +170,7 @@ cp debian.master/changelog debian/changelog
 chmod a+x debian/rules debian/scripts/* debian/scripts/misc/* || true
 
 # Debug info is the long part of an Ubuntu kernel build, and nothing here
-# needs it. CONFIG_DEBUG_PAGEALLOC must also stay disabled because v4 keeps
+# needs it. CONFIG_DEBUG_PAGEALLOC must also stay disabled because v4/v5 keep
 # pre-shielded pool pages unmapped (P=0) in the direct map. Ubuntu keeps the
 # configuration in an annotations file; this updates those amd64 entries and
 # changes nothing else.
@@ -205,6 +243,7 @@ image=$work/linux-image-unsigned-${release}_${new_version}_amd64.deb
 modules=$work/linux-modules-${release}_${new_version}_amd64.deb
 [ -f "$image" ] && [ -f "$modules" ] || die "the build ended without the two packages"
 
+# Verify all 55 v3 (19) + v4 (14) + v5 (22) System.map symbols.
 # grep -c reads to the end of its input, so the pipe never closes early.
 in_modules() { dpkg-deb --fsys-tarfile "$modules" | tar -xO "./boot/$1-$release"; }
 for sym in \
@@ -240,16 +279,38 @@ for sym in \
 	tdx_pool_refill_pages \
 	tdx_pool_scrub_pages \
 	tdx_pool_shrink_restored \
-	tdx_in_seam_quarantined; do
+	tdx_in_seam_quarantined \
+	set_direct_map_2m_invalid_noflush \
+	set_direct_map_2m_default_global_noflush \
+	set_direct_map_2m_split_np \
+	tdx_unshield_private_page_2m \
+	tdx_leak_private_pages \
+	tdx_pfn_range_is_shielded \
+	tdx_mark_pages_in_seam \
+	tdx_pool_alloc_folio_2m \
+	tdx_pool_put_clean_folio_2m \
+	tdx_pool_try_divert_free_2m \
+	tdx_split_2m_folio \
+	tdh_mem_page_demote \
+	tdh_mem_range_unblock \
+	tdx_clear_pages_in_seam \
+	tdx_pool_2m_free_folios \
+	tdx_pool_2m_hit \
+	tdx_pool_2m_fallback_4k \
+	tdx_pool_2m_refill_folios \
+	tdx_pool_2m_scrub_folios \
+	tdx_pool_2m_shrink_restored \
+	tdx_pool_2m_demote_ok \
+	tdx_pool_2m_demote_fail; do
 	in_modules System.map | grep -c " ${sym}\$" >/dev/null ||
 		die "the kernel that was built is missing ${sym} from the patch"
 done
-for symbol in CONFIG_INTEL_TDX_HOST=y CONFIG_KVM_INTEL_TDX=y; do
+for symbol in CONFIG_INTEL_TDX_HOST=y CONFIG_KVM_INTEL_TDX=y CONFIG_TRANSPARENT_HUGEPAGE=y; do
 	in_modules config | grep -c -x "$symbol" >/dev/null ||
 		die "the kernel that was built has no $symbol"
 done
 if in_modules config | grep -c -x "CONFIG_DEBUG_PAGEALLOC=y" >/dev/null; then
-	die "the kernel that was built has CONFIG_DEBUG_PAGEALLOC=y (incompatible with the v4 pre-shielded pool)"
+	die "the kernel that was built has CONFIG_DEBUG_PAGEALLOC=y (incompatible with the pre-shielded pool)"
 fi
 
 echo

@@ -1,0 +1,52 @@
+KVM: TDX: batch KVM_TDX_INIT_MEM_REGION population up to 64 pages
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Part of the storm-research v5 modular patch series targeting Ubuntu linux
+7.0.0-44.44 (resolute). Apply patches 0001..0006 in order with `patch -p1 -F 0`,
+or apply the unified ../tdx-direct-map.patch to a clean tree.
+
+diff --git a/arch/x86/kvm/vmx/tdx.c b/arch/x86/kvm/vmx/tdx.c
+index 302a283..39ac37b 100644
+--- a/arch/x86/kvm/vmx/tdx.c
++++ b/arch/x86/kvm/vmx/tdx.c
+@@ -3375,31 +3375,34 @@ static int tdx_vcpu_init_mem_region(struct kvm_vcpu *vcpu, struct kvm_tdx_cmd *c
+ 
+ 	ret = 0;
+ 	while (region.nr_pages) {
++		long batch;
++
+ 		if (signal_pending(current)) {
+ 			ret = -EINTR;
+ 			break;
+ 		}
+ 
++		batch = min_t(u64, region.nr_pages, 64ULL);
+ 		arg = (struct tdx_gmem_post_populate_arg) {
+ 			.vcpu = vcpu,
+ 			.flags = cmd->flags,
+ 		};
+ 		gmem_ret = kvm_gmem_populate(kvm, gpa_to_gfn(region.gpa),
+ 					     u64_to_user_ptr(region.source_addr),
+-					     1, false, tdx_gmem_post_populate, &arg);
++					     batch, false, tdx_gmem_post_populate, &arg);
+ 		if (gmem_ret < 0) {
+ 			ret = gmem_ret;
+ 			break;
+ 		}
+ 
+-		if (gmem_ret != 1) {
++		if (gmem_ret == 0 || gmem_ret > batch) {
+ 			ret = -EIO;
+ 			break;
+ 		}
+ 
+-		region.source_addr += PAGE_SIZE;
+-		region.gpa += PAGE_SIZE;
+-		region.nr_pages--;
++		region.source_addr += (u64)gmem_ret << PAGE_SHIFT;
++		region.gpa += (u64)gmem_ret << PAGE_SHIFT;
++		region.nr_pages -= (u64)gmem_ret;
+ 
+ 		cond_resched();
+ 	}

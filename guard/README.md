@@ -25,7 +25,7 @@ What happens underneath, as far as it was established on the host where this was
 
 The poisoned line can come from a real memory fault or from a write to the guest's private memory that did not use the guest's key. The guard does not care which.
 
-This was seen on a Xeon 6 E-core host (Sierra Forest, Xeon 6746E) with TDX module 1.5.36, Linux 7.0 and QEMU 10.2.
+This was seen on a 6th-Gen TDX E-core host with TDX module 1.5.36, Linux 7.0 and QEMU 10.2.
 
 ## Is a host exposed?
 
