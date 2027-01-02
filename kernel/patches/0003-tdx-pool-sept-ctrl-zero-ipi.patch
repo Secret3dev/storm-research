@@ -1,0 +1,404 @@
+x86/tdx, kvm/tdx: zero-IPI pre-shielded pool for Secure EPT and TD control pages
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Part of the storm-research v5 modular patch series targeting Ubuntu linux
+7.0.0-44.44 (resolute). Apply patches 0001..0006 in order with `patch -p1 -F 0`,
+or apply the unified ../tdx-direct-map.patch to a clean tree.
+
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 64be4da..92ecc03 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -609,8 +609,15 @@ static int mmu_split_external_spt_cache_4k(struct kvm_vcpu *vcpu)
+ 
+ 	for (i = 0; i < mc->nobjs; i++) {
+ 		unsigned long addr = (unsigned long)mc->objects[i];
+-		pte_t *pte = lookup_address(addr, &level);
++		pte_t *pte;
+ 
++#ifdef CONFIG_INTEL_TDX_HOST
++		/* Pre-shielded pool pages are already 4K and P=0 in direct map. */
++		if (static_branch_unlikely(&tdx_pool_active) &&
++		    tdx_pfn_is_shielded(page_to_pfn(virt_to_page((void *)addr))))
++			continue;
++#endif
++		pte = lookup_address(addr, &level);
+ 		if (pte && level == PG_LEVEL_4K)
+ 			continue;
+ 		r = set_memory_4k(addr, 1);
+@@ -620,6 +627,39 @@ static int mmu_split_external_spt_cache_4k(struct kvm_vcpu *vcpu)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_INTEL_TDX_HOST
++static int mmu_topup_external_spt_cache_pool(struct kvm_vcpu *vcpu, int min)
++{
++	struct kvm_mmu_memory_cache *mc = &vcpu->arch.mmu_external_spt_cache;
++
++	if (mc->nobjs >= min)
++		return 0;
++
++	if (unlikely(!mc->objects)) {
++		mc->objects = kvmalloc_array(KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE,
++					     sizeof(void *),
++					     GFP_KERNEL_ACCOUNT);
++		if (!mc->objects)
++			return -ENOMEM;
++		mc->capacity = KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE;
++	}
++
++	while (mc->nobjs < mc->capacity) {
++		struct page *page = tdx_pool_alloc_page();
++
++		if (!page)
++			break;
++		mc->objects[mc->nobjs++] = page_address(page);
++	}
++
++	if (mc->nobjs >= min)
++		return 0;
++
++	/* Pool empty: fall back to v3 GFP_KERNEL_ACCOUNT pages (split below). */
++	return kvm_mmu_topup_memory_cache(mc, min);
++}
++#endif
++
+ static int mmu_topup_memory_caches(struct kvm_vcpu *vcpu, bool maybe_indirect)
+ {
+ 	int r;
+@@ -630,8 +670,13 @@ static int mmu_topup_memory_caches(struct kvm_vcpu *vcpu, bool maybe_indirect)
+ 	if (r)
+ 		return r;
+ 	if (kvm_has_mirrored_tdp(vcpu->kvm)) {
+-		r = kvm_mmu_topup_memory_cache(&vcpu->arch.mmu_external_spt_cache,
+-					       PT64_ROOT_MAX_LEVEL);
++#ifdef CONFIG_INTEL_TDX_HOST
++		if (static_branch_unlikely(&tdx_pool_active))
++			r = mmu_topup_external_spt_cache_pool(vcpu, PT64_ROOT_MAX_LEVEL);
++		else
++#endif
++			r = kvm_mmu_topup_memory_cache(&vcpu->arch.mmu_external_spt_cache,
++						       PT64_ROOT_MAX_LEVEL);
+ 		if (r)
+ 			return r;
+ 		r = mmu_split_external_spt_cache_4k(vcpu);
+diff --git a/arch/x86/kvm/vmx/tdx.c b/arch/x86/kvm/vmx/tdx.c
+index ffa1f11..58a5831 100644
+--- a/arch/x86/kvm/vmx/tdx.c
++++ b/arch/x86/kvm/vmx/tdx.c
+@@ -350,9 +350,20 @@ static int tdx_reclaim_page(struct page *page)
+ 		return r;
+ 
+ 	/*
+-	 * S-EPT and control pages were removed from the direct map once the
+-	 * TDX module took them. Restore the map before the reset helper writes
+-	 * through it, and leak the page (caller sees an error) if that fails.
++	 * Pre-shielded pool pages stay P=0 in the direct map after
++	 * __tdx_reclaim_page() succeeds; clear in_seam and let the caller's
++	 * __free_page()/free_page() divert locklessly to async WC MOVDIR64B scrub.
++	 */
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(page))) {
++		tdx_clear_page_in_seam(page);
++		return 0;
++	}
++
++	/*
++	 * v3 fallback: S-EPT and control pages were removed from the direct map
++	 * once the TDX module took them. Restore the map before the reset helper
++	 * writes through it, and leak the page (caller sees an error) if that fails.
+ 	 */
+ 	if (tdx_reclaim_unshield_page(page))
+ 		return -EIO;
+@@ -618,9 +629,21 @@ static void tdx_reclaim_td_control_pages(struct kvm *kvm)
+ 	}
+ 
+ 	/*
+-	 * TDR was removed from the direct map after TDH.MNG.CREATE. Restore it
+-	 * before the reset and the free. If that fails, leak the page and
+-	 * forget it so a second pass does not reclaim it again.
++	 * CRITICAL TDR INVARIANT: Clear in_seam strictly AFTER BOTH
++	 * __tdx_reclaim_page(tdr_page) AND tdh_phymem_page_wbinvd_tdr() succeed.
++	 */
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(kvm_tdx->td.tdr_page))) {
++		tdx_clear_page_in_seam(kvm_tdx->td.tdr_page);
++		__free_page(kvm_tdx->td.tdr_page);
++		kvm_tdx->td.tdr_page = NULL;
++		return;
++	}
++
++	/*
++	 * v3 fallback: TDR was removed from the direct map after TDH.MNG.CREATE.
++	 * Restore it before the reset and the free. If that fails, leak the page
++	 * and forget it so a second pass does not reclaim it again.
+ 	 */
+ 	if (tdx_reclaim_unshield_page(kvm_tdx->td.tdr_page)) {
+ 		tdx_leak_private_page(kvm_tdx->td.tdr_page);
+@@ -2457,12 +2480,18 @@ static int __tdx_td_init(struct kvm *kvm, struct td_params *td_params,
+ 
+ 	atomic_inc(&nr_configured_hkid);
+ 
+-	tdr_page = alloc_page(GFP_KERNEL_ACCOUNT);
+-	if (!tdr_page)
+-		goto free_hkid;
+-	/* Split now; the page leaves the direct map after TDH.MNG.CREATE. */
+-	if (tdx_split_direct_map_4k(tdr_page))
+-		goto free_tdr;
++	if (static_branch_unlikely(&tdx_pool_active))
++		tdr_page = tdx_pool_alloc_page();
++	else
++		tdr_page = NULL;
++	if (!tdr_page) {
++		tdr_page = alloc_page(GFP_KERNEL_ACCOUNT);
++		if (!tdr_page)
++			goto free_hkid;
++		/* Split now; the page leaves the direct map after TDH.MNG.CREATE. */
++		if (tdx_split_direct_map_4k(tdr_page))
++			goto free_tdr;
++	}
+ 
+ 	kvm_tdx->td.tdcs_nr_pages = tdx_sysinfo->td_ctrl.tdcs_base_size / PAGE_SIZE;
+ 	/* TDVPS = TDVPR(4K page) + TDCX(multiple 4K pages), -1 for TDVPR. */
+@@ -2473,11 +2502,17 @@ static int __tdx_td_init(struct kvm *kvm, struct td_params *td_params,
+ 		goto free_tdr;
+ 
+ 	for (i = 0; i < kvm_tdx->td.tdcs_nr_pages; i++) {
+-		tdcs_pages[i] = alloc_page(GFP_KERNEL_ACCOUNT);
+-		if (!tdcs_pages[i])
+-			goto free_tdcs;
+-		if (tdx_split_direct_map_4k(tdcs_pages[i]))
+-			goto free_tdcs;
++		if (static_branch_unlikely(&tdx_pool_active))
++			tdcs_pages[i] = tdx_pool_alloc_page();
++		else
++			tdcs_pages[i] = NULL;
++		if (!tdcs_pages[i]) {
++			tdcs_pages[i] = alloc_page(GFP_KERNEL_ACCOUNT);
++			if (!tdcs_pages[i])
++				goto free_tdcs;
++			if (tdx_split_direct_map_4k(tdcs_pages[i]))
++				goto free_tdcs;
++		}
+ 	}
+ 
+ 	if (!zalloc_cpumask_var(&packages, GFP_KERNEL))
+@@ -2954,13 +2989,19 @@ static int tdx_td_vcpu_init(struct kvm_vcpu *vcpu, u64 vcpu_rcx)
+ 	int ret, i;
+ 	u64 err;
+ 
+-	page = alloc_page(GFP_KERNEL_ACCOUNT);
+-	if (!page)
+-		return -ENOMEM;
+-	/* Split now; the page leaves the direct map after TDH.VP.CREATE. */
+-	if (tdx_split_direct_map_4k(page)) {
+-		__free_page(page);
+-		return -ENOMEM;
++	if (static_branch_unlikely(&tdx_pool_active))
++		page = tdx_pool_alloc_page();
++	else
++		page = NULL;
++	if (!page) {
++		page = alloc_page(GFP_KERNEL_ACCOUNT);
++		if (!page)
++			return -ENOMEM;
++		/* Split now; the page leaves the direct map after TDH.VP.CREATE. */
++		if (tdx_split_direct_map_4k(page)) {
++			__free_page(page);
++			return -ENOMEM;
++		}
+ 	}
+ 	tdx->vp.tdvpr_page = page;
+ 
+@@ -2979,15 +3020,23 @@ static int tdx_td_vcpu_init(struct kvm_vcpu *vcpu, u64 vcpu_rcx)
+ 	}
+ 
+ 	for (i = 0; i < kvm_tdx->td.tdcx_nr_pages; i++) {
+-		page = alloc_page(GFP_KERNEL_ACCOUNT);
++		if (static_branch_unlikely(&tdx_pool_active))
++			page = tdx_pool_alloc_page();
++		else
++			page = NULL;
+ 		if (!page) {
+-			ret = -ENOMEM;
+-			goto free_tdcx;
+-		}
+-		tdx->vp.tdcx_pages[i] = page;
+-		if (tdx_split_direct_map_4k(page)) {
+-			ret = -ENOMEM;
+-			goto free_tdcx;
++			page = alloc_page(GFP_KERNEL_ACCOUNT);
++			if (!page) {
++				ret = -ENOMEM;
++				goto free_tdcx;
++			}
++			tdx->vp.tdcx_pages[i] = page;
++			if (tdx_split_direct_map_4k(page)) {
++				ret = -ENOMEM;
++				goto free_tdcx;
++			}
++		} else {
++			tdx->vp.tdcx_pages[i] = page;
+ 		}
+ 	}
+ 
+diff --git a/arch/x86/virt/vmx/tdx/tdx.c b/arch/x86/virt/vmx/tdx/tdx.c
+index 9eae416..3d379bd 100644
+--- a/arch/x86/virt/vmx/tdx/tdx.c
++++ b/arch/x86/virt/vmx/tdx/tdx.c
+@@ -3214,10 +3214,26 @@ u64 tdh_mng_addcx(struct tdx_td *td, struct page *tdcs_page)
+ 	};
+ 	u64 ret;
+ 
+-	tdx_clflush_page(tdcs_page);
+-	ret = seamcall(TDH_MNG_ADDCX, &args);
+-	if (!ret)
+-		tdx_hide_ctrl_page(tdcs_page);
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(tdcs_page))) {
++		unsigned long pfn = page_to_pfn(tdcs_page);
++		bool was_clean = !test_bit(pfn, tdx_needs_scrub_bitmap);
++
++		tdx_mark_page_in_seam(tdcs_page);
++		ret = seamcall(TDH_MNG_ADDCX, &args);
++		if (ret) {
++			tdx_clear_page_in_seam(tdcs_page);
++			if (was_clean && tdx_pfn_in_range(pfn))
++				clear_bit(pfn, tdx_needs_scrub_bitmap);
++		}
++	} else {
++		if (static_branch_unlikely(&tdx_pool_active))
++			atomic64_inc(&tdx_pool_fallback_v3);
++		tdx_clflush_page(tdcs_page);
++		ret = seamcall(TDH_MNG_ADDCX, &args);
++		if (!ret)
++			tdx_hide_ctrl_page(tdcs_page);
++	}
+ 	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_mng_addcx);
+@@ -3273,10 +3289,26 @@ u64 tdh_mem_sept_add(struct tdx_td *td, u64 gpa, int level, struct page *page, u
+ 	};
+ 	u64 ret;
+ 
+-	tdx_clflush_page(page);
+-	ret = seamcall_ret(TDH_MEM_SEPT_ADD, &args);
+-	if (!ret)
+-		tdx_hide_sept_page(page);
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(page))) {
++		unsigned long pfn = page_to_pfn(page);
++		bool was_clean = !test_bit(pfn, tdx_needs_scrub_bitmap);
++
++		tdx_mark_page_in_seam(page);
++		ret = seamcall_ret(TDH_MEM_SEPT_ADD, &args);
++		if (ret) {
++			tdx_clear_page_in_seam(page);
++			if (was_clean && tdx_pfn_in_range(pfn))
++				clear_bit(pfn, tdx_needs_scrub_bitmap);
++		}
++	} else {
++		if (static_branch_unlikely(&tdx_pool_active))
++			atomic64_inc(&tdx_pool_fallback_v3);
++		tdx_clflush_page(page);
++		ret = seamcall_ret(TDH_MEM_SEPT_ADD, &args);
++		if (!ret)
++			tdx_hide_sept_page(page);
++	}
+ 
+ 	*ext_err1 = args.rcx;
+ 	*ext_err2 = args.rdx;
+@@ -3293,10 +3325,26 @@ u64 tdh_vp_addcx(struct tdx_vp *vp, struct page *tdcx_page)
+ 	};
+ 	u64 ret;
+ 
+-	tdx_clflush_page(tdcx_page);
+-	ret = seamcall(TDH_VP_ADDCX, &args);
+-	if (!ret)
+-		tdx_hide_ctrl_page(tdcx_page);
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(tdcx_page))) {
++		unsigned long pfn = page_to_pfn(tdcx_page);
++		bool was_clean = !test_bit(pfn, tdx_needs_scrub_bitmap);
++
++		tdx_mark_page_in_seam(tdcx_page);
++		ret = seamcall(TDH_VP_ADDCX, &args);
++		if (ret) {
++			tdx_clear_page_in_seam(tdcx_page);
++			if (was_clean && tdx_pfn_in_range(pfn))
++				clear_bit(pfn, tdx_needs_scrub_bitmap);
++		}
++	} else {
++		if (static_branch_unlikely(&tdx_pool_active))
++			atomic64_inc(&tdx_pool_fallback_v3);
++		tdx_clflush_page(tdcx_page);
++		ret = seamcall(TDH_VP_ADDCX, &args);
++		if (!ret)
++			tdx_hide_ctrl_page(tdcx_page);
++	}
+ 	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_vp_addcx);
+@@ -3373,10 +3421,26 @@ u64 tdh_mng_create(struct tdx_td *td, u16 hkid)
+ 	};
+ 	u64 ret;
+ 
+-	tdx_clflush_page(td->tdr_page);
+-	ret = seamcall(TDH_MNG_CREATE, &args);
+-	if (!ret)
+-		tdx_hide_ctrl_page(td->tdr_page);
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(td->tdr_page))) {
++		unsigned long pfn = page_to_pfn(td->tdr_page);
++		bool was_clean = !test_bit(pfn, tdx_needs_scrub_bitmap);
++
++		tdx_mark_page_in_seam(td->tdr_page);
++		ret = seamcall(TDH_MNG_CREATE, &args);
++		if (ret) {
++			tdx_clear_page_in_seam(td->tdr_page);
++			if (was_clean && tdx_pfn_in_range(pfn))
++				clear_bit(pfn, tdx_needs_scrub_bitmap);
++		}
++	} else {
++		if (static_branch_unlikely(&tdx_pool_active))
++			atomic64_inc(&tdx_pool_fallback_v3);
++		tdx_clflush_page(td->tdr_page);
++		ret = seamcall(TDH_MNG_CREATE, &args);
++		if (!ret)
++			tdx_hide_ctrl_page(td->tdr_page);
++	}
+ 	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_mng_create);
+@@ -3389,10 +3453,26 @@ u64 tdh_vp_create(struct tdx_td *td, struct tdx_vp *vp)
+ 	};
+ 	u64 ret;
+ 
+-	tdx_clflush_page(vp->tdvpr_page);
+-	ret = seamcall(TDH_VP_CREATE, &args);
+-	if (!ret)
+-		tdx_hide_ctrl_page(vp->tdvpr_page);
++	if (static_branch_unlikely(&tdx_pool_active) &&
++	    tdx_pfn_is_shielded(page_to_pfn(vp->tdvpr_page))) {
++		unsigned long pfn = page_to_pfn(vp->tdvpr_page);
++		bool was_clean = !test_bit(pfn, tdx_needs_scrub_bitmap);
++
++		tdx_mark_page_in_seam(vp->tdvpr_page);
++		ret = seamcall(TDH_VP_CREATE, &args);
++		if (ret) {
++			tdx_clear_page_in_seam(vp->tdvpr_page);
++			if (was_clean && tdx_pfn_in_range(pfn))
++				clear_bit(pfn, tdx_needs_scrub_bitmap);
++		}
++	} else {
++		if (static_branch_unlikely(&tdx_pool_active))
++			atomic64_inc(&tdx_pool_fallback_v3);
++		tdx_clflush_page(vp->tdvpr_page);
++		ret = seamcall(TDH_VP_CREATE, &args);
++		if (!ret)
++			tdx_hide_ctrl_page(vp->tdvpr_page);
++	}
+ 	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM(tdh_vp_create);

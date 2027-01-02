@@ -1,0 +1,175 @@
+x86/tdx: pool refill and trim hysteresis with idle debounce
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Part of the storm-research v5 modular patch series targeting Ubuntu linux
+7.0.0-44.44 (resolute). Apply patches 0001..0006 in order with `patch -p1 -F 0`,
+or apply the unified ../tdx-direct-map.patch to a clean tree.
+
+diff --git a/arch/x86/virt/vmx/tdx/tdx.c b/arch/x86/virt/vmx/tdx/tdx.c
+index 8101a7e..9eae416 100644
+--- a/arch/x86/virt/vmx/tdx/tdx.c
++++ b/arch/x86/virt/vmx/tdx/tdx.c
+@@ -1611,6 +1611,9 @@ static unsigned long tdx_bitmap_nr_pfns;
+ #define TDX_SHRINK_MIN_AVAIL_PAGES	(128ULL * 1024 * 256) /* 128 GiB */
+ 
+ static atomic64_t tdx_pool_target_mb = ATOMIC64_INIT(TDX_POOL_DEFAULT_MB);
++static atomic_t tdx_pool_warmup_requested = ATOMIC_INIT(0);
++static atomic_t tdx_pool_force_trim = ATOMIC_INIT(0);
++static atomic64_t tdx_pool_last_alloc_jiffies = ATOMIC64_INIT(0);
+ static bool tdx_pool_selftest_enabled;
+ static bool tdx_selftest_expect_quarantine;
+ 
+@@ -1831,6 +1834,42 @@ static inline unsigned long tdx_pool_target_pages(void)
+ 	return (unsigned long)(mb << (20 - PAGE_SHIFT));
+ }
+ 
++static inline unsigned long tdx_pool_low_watermark(unsigned long target)
++{
++	unsigned long margin = max(target / 10, 262144UL);
++
++	if (target > margin)
++		return target - margin;
++	return target / 2;
++}
++
++static inline unsigned long tdx_pool_high_watermark(unsigned long target)
++{
++	return target + max(target / 20, 131072UL);
++}
++
++static inline bool tdx_pool_4k_should_refill(bool bypass)
++{
++	unsigned long target = tdx_pool_target_pages();
++	long cur = atomic64_read(&tdx_pool_free_pages);
++	long effective;
++	unsigned long last_j;
++
++	if (cur >= (long)target)
++		return false;
++	if (bypass)
++		return true;
++	effective = cur + atomic64_read(&tdx_scrub_pending);
++	if (effective >= (long)tdx_pool_low_watermark(target))
++		return false;
++	if (cur > (long)(target / 2)) {
++		last_j = (unsigned long)atomic64_read(&tdx_pool_last_alloc_jiffies);
++		if (last_j && time_before(jiffies, last_j + 2 * HZ))
++			return false;
++	}
++	return true;
++}
++
+ struct page *tdx_pool_alloc_page(void)
+ {
+ 	struct page *batch[TDX_MAG_REFILL_BATCH];
+@@ -1878,11 +1917,22 @@ struct page *tdx_pool_alloc_page(void)
+ 
+ 	atomic64_dec(&tdx_pool_free_pages);
+ 	atomic64_inc(&tdx_pool_hit);
++	atomic64_set(&tdx_pool_last_alloc_jiffies, (s64)jiffies);
+ 
+-	/* Wake background refill if pool dropped below target */
+-	if ((unsigned long)atomic64_read(&tdx_pool_free_pages) +
+-	    TDX_POOL_REFILL_BATCH_PAGES <= tdx_pool_target_pages())
+-		wake_up(&tdx_refill_wq);
++	/*
++	 * Refill hysteresis: count in-flight scrub pages so routine TD recycles do
++	 * not thrash buddy alloc/split/trim. Bypass during warmup or selftest.
++	 */
++	{
++		unsigned long target = tdx_pool_target_pages();
++		long effective = atomic64_read(&tdx_pool_free_pages) +
++				 atomic64_read(&tdx_scrub_pending);
++
++		if (effective < (long)tdx_pool_low_watermark(target) ||
++		    atomic_read(&tdx_pool_warmup_requested) > 0 ||
++		    tdx_pool_selftest_enabled)
++			wake_up(&tdx_refill_wq);
++	}
+ 
+ 	/* Verify clean pre-shielded invariant before handing to guest_memfd. */
+ 	if (WARN_ON_ONCE(!tdx_pfn_is_shielded(page_to_pfn(page)) ||
+@@ -2241,20 +2291,44 @@ static int tdx_pool_refill_thread(void *data)
+ 		long cur = atomic64_read(&tdx_pool_free_pages);
+ 		long avail = si_mem_available();
+ 		unsigned long min_avail = tdx_pool_min_host_avail_pages();
++		bool bypass = atomic_read(&tdx_pool_warmup_requested) > 0 ||
++			      tdx_pool_selftest_enabled;
++		bool force_trim = atomic_read(&tdx_pool_force_trim) > 0 ||
++				  avail < (long)min_avail;
++		unsigned long high_wm = tdx_pool_high_watermark(target);
++		bool need_refill;
+ 		unsigned long want, n = 0, i;
+ 
+-		if (cur > (long)target + 64) {
++		if (cur > (long)target && (force_trim || cur > (long)high_wm)) {
+ 			tdx_pool_trim_pages((unsigned long)(cur - (long)target));
++			if (atomic64_read(&tdx_pool_free_pages) <= (long)target)
++				atomic_set(&tdx_pool_force_trim, 0);
+ 			continue;
+ 		}
+-
+-		if (cur >= (long)target || avail <= (long)min_avail) {
+-			wait_event_interruptible_timeout(
+-				tdx_refill_wq,
+-				kthread_should_stop() ||
+-				atomic64_read(&tdx_pool_free_pages) < (long)tdx_pool_target_pages() ||
+-				atomic64_read(&tdx_pool_free_pages) > (long)tdx_pool_target_pages() + 64,
+-				msecs_to_jiffies(250));
++		if (cur <= (long)target && atomic_read(&tdx_pool_force_trim))
++			atomic_set(&tdx_pool_force_trim, 0);
++
++		need_refill = tdx_pool_4k_should_refill(bypass);
++
++		if (!need_refill || avail <= (long)min_avail) {
++			if (avail <= (long)min_avail) {
++				wait_event_interruptible_timeout(
++					tdx_refill_wq,
++					kthread_should_stop() ||
++					atomic_read(&tdx_pool_force_trim) > 0,
++					msecs_to_jiffies(250));
++			} else {
++				wait_event_interruptible_timeout(
++					tdx_refill_wq,
++					kthread_should_stop() ||
++					atomic_read(&tdx_pool_force_trim) > 0 ||
++					tdx_pool_4k_should_refill(
++						atomic_read(&tdx_pool_warmup_requested) > 0 ||
++						tdx_pool_selftest_enabled) ||
++					atomic64_read(&tdx_pool_free_pages) >
++						(long)tdx_pool_high_watermark(tdx_pool_target_pages()),
++					msecs_to_jiffies(250));
++			}
+ 			continue;
+ 		}
+ 
+@@ -2869,9 +2943,13 @@ static ssize_t target_mb_store(struct kobject *kobj, struct kobj_attribute *attr
+ {
+ 	u64 val;
+ 
++	u64 prev;
++
+ 	if (kstrtou64(buf, 0, &val))
+ 		return -EINVAL;
+-	atomic64_set(&tdx_pool_target_mb, val);
++	prev = (u64)atomic64_xchg(&tdx_pool_target_mb, val);
++	if (val < prev)
++		atomic_set(&tdx_pool_force_trim, 1);
+ 	wake_up(&tdx_refill_wq);
+ 	return count;
+ }
+@@ -2912,11 +2990,13 @@ static ssize_t warmup_wait_store(struct kobject *kobj, struct kobj_attribute *at
+ 		return -EINVAL;
+ 	if (secs > 1800)
+ 		secs = 1800;
++	atomic_inc(&tdx_pool_warmup_requested);
+ 	wake_up(&tdx_refill_wq);
+ 	rem = wait_event_interruptible_timeout(
+ 		tdx_warmup_wq,
+ 		atomic64_read(&tdx_pool_free_pages) >= (long)tdx_pool_target_pages(),
+ 		secs * HZ);
++	atomic_dec(&tdx_pool_warmup_requested);
+ 	if (rem < 0)
+ 		return rem;
+ 	if (atomic64_read(&tdx_pool_free_pages) < (long)tdx_pool_target_pages())
